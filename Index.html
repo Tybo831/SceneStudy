@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Line Learner (Prompt Me)</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 18px; max-width: 980px; }
+    textarea { width: 100%; min-height: 180px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+    .card { border: 1px solid #ddd; border-radius: 10px; padding: 14px; margin-top: 12px; }
+    .label { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: #666; margin-bottom: 6px; }
+    .big { font-size: 20px; line-height: 1.35; }
+    button { padding: 10px 12px; border-radius: 10px; border: 1px solid #ccc; background: #fff; cursor: pointer; }
+    button.primary { border-color: #111; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    select, input[type="range"] { padding: 8px; }
+    .pill { display: inline-block; padding: 4px 10px; border: 1px solid #ddd; border-radius: 999px; font-size: 12px; color: #444; }
+    .pass { color: #0a7a2f; font-weight: 600; }
+    .fail { color: #b00020; font-weight: 600; }
+    .muted { color: #666; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    @media (max-width: 800px) { .grid { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <h1>Line Learner — “Prompt Me”</h1>
+  <p class="muted">
+    Best in <b>Chrome/Edge</b>. Paste your script as <code>CHARACTER: line</code> per line.
+  </p>
+
+  <div class="card">
+    <div class="label">Script</div>
+    <textarea id="script" placeholder="PHILIP: What do you want?
+ELIZABETH: I want the truth.
+PHILIP: You can’t handle the truth.">PHILIP: What do you want?
+ELIZABETH: I want the truth.
+PHILIP: You can’t handle the truth.
+ELIZABETH: Try me.
+PHILIP: Not tonight.</textarea>
+
+    <div class="row" style="margin-top:10px;">
+      <button id="parse" class="primary">Parse Script</button>
+      <span id="parseStatus" class="pill">Not parsed</span>
+    </div>
+
+    <div class="row" style="margin-top:10px;">
+      <label>My character:
+        <select id="myChar"></select>
+      </label>
+
+      <label>Strictness:
+        <select id="strictness">
+          <option value="0.70">Lenient</option>
+          <option value="0.82" selected>Normal</option>
+          <option value="0.92">Strict</option>
+        </select>
+      </label>
+
+      <label class="row" style="gap:8px;">
+        <input type="checkbox" id="speakCue" checked />
+        Speak cue line
+      </label>
+
+      <label class="row" style="gap:8px;">
+        <input type="checkbox" id="coldRead" />
+        Cold read (hide your line until after attempt)
+      </label>
+    </div>
+
+    <div class="row" style="margin-top:10px;">
+      <button id="start" class="primary" disabled>Start Prompt Mode</button>
+      <button id="stop" disabled>Stop</button>
+      <button id="reset" disabled>Reset</button>
+      <span id="micStatus" class="pill">Mic: idle</span>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="label">Cue (other character)</div>
+      <div id="cue" class="big muted">—</div>
+      <div style="margin-top:10px;">
+        <span id="cueMeta" class="pill">—</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="label">Your turn</div>
+      <div id="yourLine" class="big muted">—</div>
+      <div style="margin-top:10px;" class="row">
+        <span id="scorePill" class="pill">Score: —</span>
+        <span id="resultPill" class="pill">Result: —</span>
+      </div>
+      <div class="card" style="margin-top:12px;">
+        <div class="label">Heard</div>
+        <div id="heard" class="muted">—</div>
+      </div>
+    </div>
+  </div>
+
+<script>
+  // ---------- Utilities ----------
+  const $ = (id) => document.getElementById(id);
+
+  function normalize(s) {
+    return (s || "")
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s]/gu, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function levenshtein(a, b) {
+    // a, b are strings
+    const m = a.length, n = b.length;
+    if (m === 0) return n;
+    if (n === 0) return m;
+
+    const dp = Array.from({length: m+1}, () => new Array(n+1).fill(0));
+    for (let i=0;i<=m;i++) dp[i][0] = i;
+    for (let j=0;j<=n;j++) dp[0][j] = j;
+
+    for (let i=1;i<=m;i++) {
+      for (let j=1;j<=n;j++) {
+        const cost = a[i-1] === b[j-1] ? 0 : 1;
+        dp[i][j] = Math.min(
+          dp[i-1][j] + 1,
+          dp[i][j-1] + 1,
+          dp[i-1][j-1] + cost
+        );
+      }
+    }
+    return dp[m][n];
+  }
+
+  function similarity(expected, spoken) {
+    const e = normalize(expected);
+    const s = normalize(spoken);
+    const maxLen = Math.max(e.length, s.length);
+    if (maxLen === 0) return 1;
+    const dist = levenshtein(e, s);
+    return 1 - (dist / maxLen);
+  }
+
+  function speak(text) {
+    if (!("speechSynthesis" in window)) return;
+    const synth = window.speechSynthesis;
+    synth.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.rate = 0.95;
+    u.lang = "en-US";
+    synth.speak(u);
+  }
+
+  // ---------- Script parsing ----------
+  function parseScript(raw) {
+    const rows = raw.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    let idx = 0;
+    const lines = rows.map((row) => {
+      const colon = row.indexOf(":");
+      if (colon > 0) {
+        const character = row.slice(0, colon).trim();
+        const text = row.slice(colon+1).trim();
+        return { id: idx++, character, text };
+      }
+      return { id: idx++, character: "NARRATION", text: row };
+    });
+    const chars = [...new Set(lines.map(l => l.character))].sort();
+    return { lines, chars };
+  }
+
+  // ---------- Prompt Mode state ----------
+  let LINES = [];
+  let CHARS = [];
+  let current = 0;
+  let running = false;
+
+  function nextMyLineIndex(fromIndex, myChar) {
+    for (let i = fromIndex; i < LINES.length; i++) {
+      if (LINES[i].character.toLowerCase() === myChar.toLowerCase()) return i;
+    }
+    return -1;
+  }
+
+  function renderPrompt(myChar) {
+    const myIdx = nextMyLineIndex(current, myChar);
+    if (myIdx === -1) {
+      $("cue").textContent = "✅ Done. End of scene.";
+      $("cueMeta").textContent = "Complete";
+      $("yourLine").textContent = "—";
+      $("heard").textContent = "—";
+      $("scorePill").textContent = "Score: —";
+      $("resultPill").textContent = "Result: —";
+      $("resultPill").className = "pill";
+      stopListening();
+      running = false;
+      $("micStatus").textContent = "Mic: idle";
+      return;
+    }
+
+    const cueLine = myIdx > 0 ? LINES[myIdx - 1] : null;
+    const expected = LINES[myIdx];
+
+    $("cue").textContent = cueLine ? `${cueLine.character}: ${cueLine.text}` : "—";
+    $("cueMeta").textContent = cueLine ? `Cue #${cueLine.id+1}` : "No cue line";
+    const cold = $("coldRead").checked;
+    $("yourLine").textContent = cold ? "(hidden — speak your line)" : `${expected.character}: ${expected.text}`;
+
+    // Reset result UI
+    $("heard").textContent = "—";
+    $("scorePill").textContent = "Score: —";
+    $("resultPill").textContent = "Result: —";
+    $("resultPill").className = "pill";
+
+    if ($("speakCue").checked && cueLine) speak(cueLine.text);
+
+    // Start listening for your line
+    startListening(expected.text, myIdx);
+  }
+
+  // ---------- Speech recognition ----------
+  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  let recog = null;
+
+  function ensureRecognizer() {
+    if (!SpeechRecognition) return null;
+    const r = new SpeechRecognition();
+    r.lang = "en-US";
+    r.interimResults = true;
+    r.continuous = false;
+    return r;
+  }
+
+  function startListening(expectedText, expectedIdx) {
+    if (!SpeechRecognition) {
+      $("micStatus").textContent = "Mic: unsupported (use Chrome/Edge)";
+      return;
+    }
+
+    stopListening();
+
+    recog = ensureRecognizer();
+    if (!recog) return;
+
+    let finalTranscript = "";
+    $("micStatus").textContent = "Mic: listening…";
+
+    recog.onresult = (event) => {
+      let interim = "";
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const t = event.results[i][0].transcript;
+        if (event.results[i].isFinal) finalTranscript += t + " ";
+        else interim += t;
+      }
+      $("heard").textContent = (finalTranscript + interim).trim();
+    };
+
+    recog.onerror = (e) => {
+      $("micStatus").textContent = `Mic: error (${e.error})`;
+    };
+
+    recog.onend = () => {
+      // Evaluate when recognition ends
+      const spoken = $("heard").textContent === "—" ? "" : $("heard").textContent;
+      evaluateAttempt(expectedText, spoken, expectedIdx);
+    };
+
+    try {
+      recog.start();
+    } catch (e) {
+      // start can throw if called too quickly
+      $("micStatus").textContent = "Mic: could not start (try again)";
+    }
+  }
+
+  function stopListening() {
+    if (recog) {
+      try { recog.onresult = null; recog.onerror = null; recog.onend = null; recog.stop(); } catch {}
+      recog = null;
+    }
+  }
+
+  function evaluateAttempt(expectedText, spoken, expectedIdx) {
+    if (!running) return;
+    $("micStatus").textContent = "Mic: scoring…";
+
+    const score = similarity(expectedText, spoken);
+    const threshold = parseFloat($("strictness").value);
+    const pass = score >= threshold;
+
+    $("scorePill").textContent = `Score: ${(score*100).toFixed(1)}% (need ${(threshold*100).toFixed(0)}%)`;
+    $("resultPill").textContent = pass ? "Result: PASS ✅" : "Result: TRY AGAIN";
+    $("resultPill").className = "pill " + (pass ? "pass" : "fail");
+
+    // Reveal line in cold read after attempt
+    if ($("coldRead").checked) {
+      const expected = LINES[expectedIdx];
+      $("yourLine").textContent = `${expected.character}: ${expected.text}`;
+    }
+
+    if (pass) {
+      // Advance to after this line
+      current = expectedIdx + 1;
+      setTimeout(() => renderPrompt($("myChar").value), 350);
+    } else {
+      // Retry same expected line
+      setTimeout(() => renderPrompt($("myChar").value), 600);
+    }
+  }
+
+  // ---------- UI wiring ----------
+  function fillChars(chars) {
+    const sel = $("myChar");
+    sel.innerHTML = "";
+    for (const c of chars) {
+      const opt = document.createElement("option");
+      opt.value = c;
+      opt.textContent = c;
+      sel.appendChild(opt);
+    }
+  }
+
+  $("parse").onclick = () => {
+    const raw = $("script").value;
+    const { lines, chars } = parseScript(raw);
+    LINES = lines;
+    CHARS = chars;
+    fillChars(chars);
+
+    $("parseStatus").textContent = `Parsed: ${lines.length} lines, ${chars.length} characters`;
+    $("start").disabled = lines.length === 0 || chars.length === 0;
+    $("reset").disabled = lines.length === 0;
+  };
+
+  $("start").onclick = async () => {
+    if (!LINES.length) return;
+    running = true;
+    $("start").disabled = true;
+    $("stop").disabled = false;
+    $("reset").disabled = false;
+    current = 0;
+    $("micStatus").textContent = "Mic: starting…";
+    renderPrompt($("myChar").value);
+  };
+
+  $("stop").onclick = () => {
+    running = false;
+    stopListening();
+    $("micStatus").textContent = "Mic: idle";
+    $("start").disabled = false;
+    $("stop").disabled = true;
+  };
+
+  $("reset").onclick = () => {
+    running = false;
+    stopListening();
+    current = 0;
+    $("cue").textContent = "—";
+    $("cueMeta").textContent = "—";
+    $("yourLine").textContent = "—";
+    $("heard").textContent = "—";
+    $("scorePill").textContent = "Score: —";
+    $("resultPill").textContent = "Result: —";
+    $("resultPill").className = "pill";
+    $("micStatus").textContent = "Mic: idle";
+    $("start").disabled = false;
+    $("stop").disabled = true;
+  };
+
+  // Auto-parse on load
+  $("parse").click();
+</script>
+</body>
+</html>
